@@ -56,22 +56,35 @@ def _anexar_preco_mercado(db: Session, candidatos: list[rules.SinaisProduto]) ->
             db.commit()
 
 
+LIMITE_SUGESTOES_POR_GERACAO = 10
+
+
 def gerar_sugestoes(db: Session) -> dict:
     """Roda as regras, busca o preco de mercado, chama o LLM pra cada candidato que ainda nao tem
     sugestao pendente em aberto, grava as sugestoes validas. Devolve um
     resumo (criadas/falhas) -- unico chamador e o endpoint disparado pelo
     clique em "Gerar sugestoes agora", que usa isso pra dar feedback
     imediato na tela."""
-    candidatos = rules.gerar_candidatos(db)
+    todos = rules.gerar_candidatos(db)
     ja_pendentes = _produtos_com_sugestao_pendente(db)
-    _anexar_preco_mercado(db, [s for s in candidatos if s.produto_id not in ja_pendentes])
+    # Free tier de LLM tem limite por minuto/dia: cada geracao processa so os
+    # `LIMITE_SUGESTOES_POR_GERACAO` produtos mais parados (nunca vendeu
+    # primeiro). Os demais ficam pra proxima geracao, nao contam como falha.
+    elegiveis = sorted(
+        (s for s in todos if s.produto_id not in ja_pendentes),
+        key=lambda s: -(s.dias_sem_venda if s.dias_sem_venda is not None else 10**6),
+    )
+    candidatos = elegiveis[:LIMITE_SUGESTOES_POR_GERACAO]
+    _anexar_preco_mercado(db, candidatos)
 
     criadas: list[PromocaoSugestao] = []
     falhas: list[dict] = []
     avaliacoes: list[dict] = []
+    analisados = 0
 
-    for sinais in candidatos:
-        if sinais.produto_id in ja_pendentes:
+    if not elegiveis:
+        # Nada novo a gerar: explica na tela que ja existem pendentes.
+        for sinais in todos:
             avaliacoes.append(
                 {
                     "produto_id": sinais.produto_id,
@@ -80,15 +93,22 @@ def gerar_sugestoes(db: Session) -> dict:
                     "motivo": "Ja existe uma sugestao pendente para este produto.",
                 }
             )
-            continue
+        analisados = len(todos)
 
+    for sinais in candidatos:
         try:
             sugestao_llm = gerar_sugestao_llm(sinais)
         except (LLMIndisponivelError, RespostaLLMInvalidaError) as e:
+            if criadas and isinstance(e, LLMIndisponivelError):
+                # Cota/IA esgotada no meio da geracao: encerra aqui e mostra
+                # so o que foi gerado, sem listar erro pro restante.
+                break
+            analisados += 1
             falha = {"produto_id": sinais.produto_id, "nome": sinais.nome, "motivo": str(e), "categoria": "llm"}
             falhas.append(falha)
             avaliacoes.append({**falha, "status": "falha"})
             continue
+        analisados += 1
 
         # Guard-rail antes de persistir: uma sugestao que fere o piso de
         # custo nem chega a aparecer pro funcionario. A contagem dessas
@@ -133,7 +153,7 @@ def gerar_sugestoes(db: Session) -> dict:
         "criadas": criadas,
         "falhas": falhas,
         "avaliacoes": avaliacoes,
-        "candidatos_avaliados": len(candidatos),
+        "candidatos_avaliados": analisados,
     }
 
 

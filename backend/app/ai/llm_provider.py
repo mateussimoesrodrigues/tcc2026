@@ -14,6 +14,7 @@ nao trava a geracao de sugestoes dos outros).
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
@@ -181,22 +182,39 @@ def _validar_resposta(dados: dict, modelo: str, *, preco_normal: Decimal | None 
     )
 
 
+# Free tier da Groq limita requisicoes e tokens por minuto. Em 429 espera o
+# `Retry-After` (com teto) e repete, em vez de cair direto pro fallback.
+GROQ_TENTATIVAS_429 = 3
+GROQ_ESPERA_MAXIMA_S = 20.0
+
+
+def _espera_429(resposta: httpx.Response, tentativa: int) -> float:
+    try:
+        espera = float(resposta.headers.get("retry-after", ""))
+    except ValueError:
+        espera = 2.0 * (tentativa + 1)
+    return min(max(espera, 1.0), GROQ_ESPERA_MAXIMA_S)
+
+
 def _chamar_groq(client: httpx.Client, sinais: SinaisProduto, api_key: str) -> dict:
     if not api_key:
         raise LLMIndisponivelError("GROQ_API_KEY nao configurada")
-    resposta = client.post(
-        GROQ_URL,
-        headers={"Authorization": f"Bearer {api_key}"},
-        json={
-            "model": GROQ_MODELO,
-            "response_format": {"type": "json_object"},
-            "temperature": 0.3,
-            "messages": [
-                {"role": "system", "content": PROMPT_SISTEMA},
-                {"role": "user", "content": _montar_prompt_usuario(sinais)},
-            ],
-        },
-    )
+    payload = {
+        "model": GROQ_MODELO,
+        "response_format": {"type": "json_object"},
+        "temperature": 0.3,
+        # Modelo de raciocinio: esforco baixo gasta bem menos tokens/min.
+        "reasoning_effort": "low",
+        "messages": [
+            {"role": "system", "content": PROMPT_SISTEMA},
+            {"role": "user", "content": _montar_prompt_usuario(sinais)},
+        ],
+    }
+    for tentativa in range(GROQ_TENTATIVAS_429):
+        resposta = client.post(GROQ_URL, headers={"Authorization": f"Bearer {api_key}"}, json=payload)
+        if resposta.status_code != 429 or tentativa == GROQ_TENTATIVAS_429 - 1:
+            break
+        time.sleep(_espera_429(resposta, tentativa))
     resposta.raise_for_status()
     corpo = resposta.json()
     return _extrair_json(corpo["choices"][0]["message"]["content"])

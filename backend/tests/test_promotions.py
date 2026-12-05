@@ -261,3 +261,40 @@ def test_validade_padrao_da_promocao_e_um_dia(db_session):
 
     restante = produto.promocao_expira_em - datetime.now(UTC).replace(tzinfo=None)
     assert timedelta(hours=23) < restante <= timedelta(days=1)
+
+
+def test_gerar_agora_limita_por_geracao_sem_reportar_falha(auth_client, db_session, monkeypatch):
+    for i in range(13):
+        produto = _produto_parado(db_session)
+        produto.nome = f"Parado {i}"
+    db_session.commit()
+    _mockar_llm_sucesso(monkeypatch)
+
+    corpo = auth_client.post("/promocoes/gerar-agora").json()
+    assert len(corpo["sugestoes_criadas"]) == 10
+    assert corpo["candidatos_avaliados"] == 10
+    assert corpo["falhas"] == []
+
+
+def test_gerar_agora_cota_esgotada_no_meio_nao_lista_erro(auth_client, db_session, monkeypatch):
+    for i in range(5):
+        _produto_parado(db_session)
+    chamadas = {"n": 0}
+
+    def fake(sinais, *, client=None):
+        chamadas["n"] += 1
+        if chamadas["n"] > 3:
+            raise llm_provider.LLMIndisponivelError("groq: 429; gemini: 429")
+        return llm_provider.SugestaoLLM(
+            percentual_desconto=Decimal("15"),
+            preco_sugerido=Decimal("17.00"),
+            justificativa="Parado.",
+            prioridade="alta",
+            modelo_usado="groq/teste-mock",
+        )
+
+    monkeypatch.setattr("app.services.promotion_service.gerar_sugestao_llm", fake)
+    corpo = auth_client.post("/promocoes/gerar-agora").json()
+    assert len(corpo["sugestoes_criadas"]) == 3
+    assert corpo["candidatos_avaliados"] == 3
+    assert corpo["falhas"] == []
